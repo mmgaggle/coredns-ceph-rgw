@@ -1,0 +1,63 @@
+s3.ceph.example.com:53 {
+    ready
+    health :8080
+    prometheus :9153
+    log
+    errors
+
+    cephrgw s3.ceph.example.com {
+        # Zonegroup FQDN template (placeholders: {zonegroup}, {api_name}, {id})
+        zonegroup_template s3.{zonegroup}.ceph.example.com
+
+        # Optional explicit per-zonegroup FQDN overrides (by zonegroup name, api_name, or UUID)
+        # zonegroup us-east s3.us-east.ceph.example.com
+        # zonegroup eu-west s3.eu-west.ceph.example.com
+
+        # One or more Ceph RGW Admin Ops API endpoints (failover supported)
+        endpoint https://rgw-1.ceph.example.com:443 https://rgw-2.ceph.example.com:443
+        admin_path /admin
+        access_key {$RGW_ACCESS_KEY}
+        secret_key {$RGW_SECRET_KEY}
+        region us-east-1
+
+        # Optional TLS settings
+        # tls_ca_file /etc/coredns/ceph-ca.crt
+        # tls_insecure_skip_verify false
+
+        # Default zonegroup for unknown buckets (e.g. virtual-hosted CreateBucket) and apex queries.
+        # Set to "master" to auto-resolve the realm's master zonegroup, or a specific zonegroup name/ID.
+        default_zonegroup master
+        unknown_bucket default
+        apex default
+
+        # Incremental mdlog tailing + periodic reconciliation + on-demand fallback
+        period_autodiscover true
+        period_refresh 5m
+
+        # mdlog tailing (/admin/log?type=metadata):
+        # By default auto-discovers the metadata master zone's endpoints from the realm period.
+        # Optionally override with explicit mdlog_endpoint URL(s).
+        # mdlog_endpoint https://master-rgw-1.ceph.example.com:443
+        mdlog_autodiscover_master true
+        mdlog_interval 5s
+        mdlog_concurrency 8
+        mdlog_max_entries 100
+
+        # Periodic full reconciliation safety net (set 0 to disable)
+        sync_interval 5m
+        sync_page_size 1000
+
+        # On-demand lookup cache for cache misses
+        cache_ttl 60s
+        negative_cache_ttl 10s
+        lookup_timeout 3s
+
+        # DNS TTL (seconds) on synthesized CNAME answers
+        ttl 30
+
+        fallthrough
+    }
+
+    # Optional fallback for SOA/NS or fallthrough queries
+    forward . 1.1.1.1 9.9.9.9
+}

@@ -1,0 +1,17 @@
+# Binaries
+/coredns
+*.test
+
+# Go workspace / caches
+vendor/
+.gocache/
+.gomodcache/
+coverage.out
+coverage.html
+
+# Editor / OS
+.DS_Store
+*.swp
+*.swo
+.idea/
+.vscode/
