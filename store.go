@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -595,15 +596,31 @@ func (s *BucketStore) SyncBuckets(ctx context.Context) error {
 	return nil
 }
 
-// ResolveBucket resolves a bucket name to its zonegroup FQDN.
+// BucketResolution holds the resolved target FQDN, zonegroup label, and optional VIP pool.
+type BucketResolution struct {
+	TargetFQDN string
+	Zonegroup  string
+	VIPPool    *VIPPool
+}
+
+// ResolveBucket resolves a bucket name to its zonegroup FQDN (and optional shuffle-sharded VIP pool).
 // Returns (targetFQDN, zonegroupLabel, found, err).
 func (s *BucketStore) ResolveBucket(ctx context.Context, bucket string) (string, string, bool, error) {
+	res, found, err := s.ResolveBucketDetail(ctx, bucket)
+	if err != nil || !found {
+		return "", res.Zonegroup, false, err
+	}
+	return res.TargetFQDN, res.Zonegroup, true, nil
+}
+
+// ResolveBucketDetail resolves a bucket name including any configured zonegroup VIP pool.
+func (s *BucketStore) ResolveBucketDetail(ctx context.Context, bucket string) (BucketResolution, bool, error) {
 	zgID, found, err := s.lookupBucketZonegroup(ctx, bucket)
 	if err != nil {
-		return "", "", false, err
+		return BucketResolution{}, false, err
 	}
 	if !found {
-		return "", "", false, nil
+		return BucketResolution{}, false, nil
 	}
 
 	zg := s.lookupZonegroup(zgID)
@@ -613,15 +630,28 @@ func (s *BucketStore) ResolveBucket(ctx context.Context, bucket string) (string,
 		zg = s.lookupZonegroup(zgID)
 	}
 
-	fqdn, ok := s.cfg.resolveZonegroupFQDN(zg, zgID)
+	label := zgLabelFor(zg, zgID)
+	fqdn, ok := s.cfg.resolveZonegroupFQDN(zg, zgID, bucket)
 	if !ok {
-		return "", zgLabelFor(zg, zgID), false, fmt.Errorf("cannot resolve FQDN for zonegroup %q (bucket %q)", zgID, bucket)
+		return BucketResolution{Zonegroup: label}, false, fmt.Errorf("cannot resolve FQDN for zonegroup %q (bucket %q)", zgID, bucket)
 	}
-	return fqdn, zgLabelFor(zg, zgID), true, nil
+	pool, _ := s.cfg.resolveZonegroupVIPPool(zg, zgID)
+	return BucketResolution{
+		TargetFQDN: fqdn,
+		Zonegroup:  label,
+		VIPPool:    pool,
+	}, true, nil
 }
 
 // ResolveDefaultFQDN resolves the configured default (or master) zonegroup FQDN.
 func (s *BucketStore) ResolveDefaultFQDN() (string, string, bool) {
+	res, ok := s.ResolveDefaultDetail("")
+	return res.TargetFQDN, res.Zonegroup, ok
+}
+
+// ResolveDefaultDetail resolves the default (or master) zonegroup FQDN and optional VIP pool
+// for a given bucket name (used when hashing {shard} for unknown/pre-CreateBucket queries).
+func (s *BucketStore) ResolveDefaultDetail(bucket string) (BucketResolution, bool) {
 	defaultZG := s.cfg.DefaultZonegroup
 
 	s.mu.RLock()
@@ -633,19 +663,119 @@ func (s *BucketStore) ResolveDefaultFQDN() (string, string, bool) {
 		if masterID == "" {
 			// Check if an explicit "master" override was provided in Corefile.
 			if fqdn, ok := s.cfg.ZonegroupOverrides[DefaultZonegroupMaster]; ok {
-				return fqdn, DefaultZonegroupMaster, true
+				pool, _ := s.cfg.resolveZonegroupVIPPool(nil, DefaultZonegroupMaster)
+				return BucketResolution{TargetFQDN: fqdn, Zonegroup: DefaultZonegroupMaster, VIPPool: pool}, true
 			}
-			return "", "", false
+			return BucketResolution{}, false
 		}
 		rawID = masterID
 	}
 
 	zg := s.lookupZonegroup(rawID)
-	fqdn, ok := s.cfg.resolveZonegroupFQDN(zg, rawID)
+	fqdn, ok := s.cfg.resolveZonegroupFQDN(zg, rawID, bucket)
 	if !ok {
-		return "", "", false
+		return BucketResolution{}, false
 	}
-	return fqdn, zgLabelFor(zg, rawID), true
+	pool, _ := s.cfg.resolveZonegroupVIPPool(zg, rawID)
+	return BucketResolution{
+		TargetFQDN: fqdn,
+		Zonegroup:  zgLabelFor(zg, rawID),
+		VIPPool:    pool,
+	}, true
+}
+
+// MatchZonegroupVIPPool checks if qname matches a zonegroup or shuffle-shard target FQDN
+// that has a configured VIPPool, enabling direct A/AAAA serving for zonegroup/shard names.
+func (s *BucketStore) MatchZonegroupVIPPool(qname string) (*VIPPool, string, bool) {
+	if len(s.cfg.ZonegroupVIPPools) == 0 {
+		return nil, "", false
+	}
+	normQ := normalizeFQDN(qname)
+
+	s.mu.RLock()
+	zgs := make([]*Zonegroup, 0, len(s.zgByID))
+	for _, zg := range s.zgByID {
+		zgs = append(zgs, zg)
+	}
+	s.mu.RUnlock()
+
+	checkMatch := func(zg *Zonegroup, rawID string) (*VIPPool, string, bool) {
+		pool, ok := s.cfg.resolveZonegroupVIPPool(zg, rawID)
+		if !ok {
+			return nil, "", false
+		}
+		label := zgLabelFor(zg, rawID)
+
+		// 1. Check explicit override match.
+		for _, k := range zonegroupLookupKeys(zg, rawID) {
+			if ov, exists := s.cfg.ZonegroupOverrides[k]; exists && ov == normQ {
+				return pool, label, true
+			}
+		}
+
+		// 2. Check template match (both sharded and unsharded).
+		if s.cfg.ZonegroupTemplate != "" {
+			zgName := rawID
+			zgAPIName := rawID
+			zgID := rawID
+			if zg != nil {
+				if zg.Name != "" {
+					zgName = zg.Name
+				}
+				if zg.APIName != "" {
+					zgAPIName = zg.APIName
+				} else if zg.Name != "" {
+					zgAPIName = zg.Name
+				}
+				if zg.ID != "" {
+					zgID = zg.ID
+				}
+			}
+			base := strings.NewReplacer(
+				"{zonegroup}", strings.ToLower(zgName),
+				"{api_name}", strings.ToLower(zgAPIName),
+				"{id}", strings.ToLower(zgID),
+			).Replace(s.cfg.ZonegroupTemplate)
+
+			if strings.Contains(base, "{shard}") {
+				shards := s.cfg.ShuffleShards
+				if shards <= 0 {
+					shards = DefaultShuffleShards
+				}
+				for i := 0; i < shards; i++ {
+					cand := normalizeFQDN(strings.ReplaceAll(base, "{shard}", strconv.Itoa(i)))
+					if cand == normQ {
+						return pool, label, true
+					}
+				}
+			} else if normalizeFQDN(base) == normQ {
+				return pool, label, true
+			}
+		}
+
+		// 3. Check period hostnames (excluding global_fqdn).
+		if s.cfg.PeriodAutoDiscover && zg != nil {
+			for _, h := range zg.Hostnames {
+				fqdn := normalizeFQDN(h)
+				if fqdn != "" && fqdn != s.cfg.GlobalFQDN && fqdn == normQ {
+					return pool, label, true
+				}
+			}
+		}
+		return nil, "", false
+	}
+
+	for _, zg := range zgs {
+		if pool, label, ok := checkMatch(zg, zg.ID); ok {
+			return pool, label, true
+		}
+	}
+	for key := range s.cfg.ZonegroupVIPPools {
+		if pool, label, ok := checkMatch(nil, key); ok {
+			return pool, label, true
+		}
+	}
+	return nil, "", false
 }
 
 func (s *BucketStore) lookupBucketZonegroup(ctx context.Context, bucket string) (string, bool, error) {

@@ -1,0 +1,37 @@
+# Example Corefile for direct-to-RGW shuffle-sharded ECMP (zero HAProxy buffering).
+# Pair with ceph-ingress-bgp running directly on each RGW node using matching vip_pools.
+ceph.example.com:53 {
+    ready
+    health :8080
+    prometheus :9153
+    log
+    errors
+
+    cephrgw s3.ceph.example.com {
+        # Deterministic bucket-to-shard CNAME target
+        zonegroup_template s{shard}.s3.{zonegroup}.ceph.example.com
+        shuffle_shards 32
+        vips_per_bucket 4
+
+        # Per-zonegroup dual-stack VIP pools (advertised via BGP ECMP by ceph-ingress-bgp on RGW nodes)
+        zonegroup_vip_pool us-east 10.50.1.0/26 2001:db8:50:1::/122
+        zonegroup_vip_pool eu-west 10.50.2.0/26 2001:db8:50:2::/122
+
+        endpoint https://rgw-local-1.ceph.example.com:443 https://rgw-local-2.ceph.example.com:443
+        access_key {$RGW_ACCESS_KEY}
+        secret_key {$RGW_SECRET_KEY}
+
+        default_zonegroup master
+        unknown_bucket default
+        apex default
+
+        mdlog_autodiscover_master true
+        mdlog_interval 5s
+        mdlog_concurrency 8
+        sync_interval 5m
+        cache_ttl 60s
+        negative_cache_ttl 10s
+        ttl 30
+        fallthrough
+    }
+}

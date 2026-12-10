@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -58,8 +59,20 @@ type Config struct {
 	GlobalFQDN string
 
 	// ZonegroupTemplate is an optional FQDN template for zonegroups, e.g.
-	// "s3.{zonegroup}.ceph.example.com". Supported placeholders: {zonegroup}, {api_name}, {id}.
+	// "s3.{zonegroup}.ceph.example.com" or "s{shard}.s3.{zonegroup}.ceph.example.com".
+	// Supported placeholders: {zonegroup}, {api_name}, {id}, {shard}.
 	ZonegroupTemplate string
+
+	// ShuffleShards is the number of deterministic bucket shards used when {shard} is in ZonegroupTemplate.
+	ShuffleShards int
+
+	// ZonegroupVIPPools maps lowercased zonegroup name, api_name, or ID to its ECMP VIP pool(s).
+	// When configured, CoreDNS inlines shuffle-sharded A/AAAA VIP records after CNAME answers and
+	// serves direct A/AAAA queries for the zonegroup/shard FQDNs.
+	ZonegroupVIPPools map[string]*VIPPool
+
+	// VIPsPerBucket is the number of shuffle-sharded A/AAAA VIP records returned per shard/zonegroup.
+	VIPsPerBucket int
 
 	// ZonegroupOverrides maps lowercased zonegroup name, api_name, or ID to a normalized FQDN.
 	ZonegroupOverrides map[string]string
@@ -140,8 +153,10 @@ type Config struct {
 // DefaultConfig returns a Config populated with sensible defaults.
 func DefaultConfig() Config {
 	return Config{
-		ZonegroupOverrides:  make(map[string]string),
-		AdminPath:           DefaultAdminPath,
+		ZonegroupOverrides:      make(map[string]string),
+		ZonegroupVIPPools:       make(map[string]*VIPPool),
+		VIPsPerBucket:           DefaultVIPsPerBucket,
+		AdminPath:               DefaultAdminPath,
 		Region:              DefaultRegion,
 		DefaultZonegroup:    DefaultZonegroupMaster,
 		UnknownBucketPolicy: UnknownBucketDefault,
@@ -198,7 +213,31 @@ func (c *Config) NormalizeAndValidate() error {
 			!strings.Contains(c.ZonegroupTemplate, "{id}") {
 			return fmt.Errorf("zonegroup_template %q must contain at least one of {zonegroup}, {api_name}, or {id}", c.ZonegroupTemplate)
 		}
+		if strings.Contains(c.ZonegroupTemplate, "{shard}") && c.ShuffleShards == 0 {
+			c.ShuffleShards = DefaultShuffleShards
+		}
 	}
+	if c.ShuffleShards < 0 {
+		return fmt.Errorf("shuffle_shards must be non-negative")
+	}
+	if c.VIPsPerBucket <= 0 {
+		return fmt.Errorf("vips_per_bucket must be positive")
+	}
+	if c.ZonegroupVIPPools == nil {
+		c.ZonegroupVIPPools = make(map[string]*VIPPool)
+	}
+	normalizedPools := make(map[string]*VIPPool, len(c.ZonegroupVIPPools))
+	for k, pool := range c.ZonegroupVIPPools {
+		key := strings.ToLower(strings.TrimSpace(k))
+		if key == "" {
+			return fmt.Errorf("zonegroup_vip_pool key cannot be empty")
+		}
+		if pool == nil || pool.Empty() {
+			return fmt.Errorf("zonegroup_vip_pool for %q must contain at least one VIP address", k)
+		}
+		normalizedPools[key] = pool
+	}
+	c.ZonegroupVIPPools = normalizedPools
 
 	if !c.PeriodAutoDiscover && c.ZonegroupTemplate == "" && len(c.ZonegroupOverrides) == 0 {
 		return fmt.Errorf("at least one of period_autodiscover, zonegroup_template, or explicit zonegroup overrides must be configured")
@@ -304,26 +343,11 @@ func normalizeFQDN(name string) string {
 
 // resolveZonegroupFQDN determines the DNS FQDN for a zonegroup using the precedence:
 //  1. Explicit Corefile override (matched by ID, Name, or APIName)
-//  2. ZonegroupTemplate (using Name, APIName, ID)
+//  2. ZonegroupTemplate (using Name, APIName, ID, and optional {shard} from bucket)
 //  3. Period auto-discovery (non-global Hostnames, then non-IP/non-global Endpoints)
-func (c *Config) resolveZonegroupFQDN(zg *Zonegroup, rawIdentifier string) (string, bool) {
+func (c *Config) resolveZonegroupFQDN(zg *Zonegroup, rawIdentifier, bucket string) (string, bool) {
 	// 1. Explicit Corefile overrides
-	candidates := make([]string, 0, 4)
-	if zg != nil {
-		if zg.ID != "" {
-			candidates = append(candidates, strings.ToLower(zg.ID))
-		}
-		if zg.Name != "" {
-			candidates = append(candidates, strings.ToLower(zg.Name))
-		}
-		if zg.APIName != "" {
-			candidates = append(candidates, strings.ToLower(zg.APIName))
-		}
-	}
-	if rawIdentifier != "" {
-		candidates = append(candidates, strings.ToLower(rawIdentifier))
-	}
-
+	candidates := zonegroupLookupKeys(zg, rawIdentifier)
 	for _, key := range candidates {
 		if fqdn, ok := c.ZonegroupOverrides[key]; ok && fqdn != "" && fqdn != c.GlobalFQDN {
 			return fqdn, true
@@ -349,10 +373,15 @@ func (c *Config) resolveZonegroupFQDN(zg *Zonegroup, rawIdentifier string) (stri
 			}
 		}
 		if zgName != "" || zgAPIName != "" || zgID != "" {
+			shard := 0
+			if c.ShuffleShards > 1 && bucket != "" {
+				shard = BucketShard(bucket, c.ShuffleShards)
+			}
 			replacer := strings.NewReplacer(
 				"{zonegroup}", strings.ToLower(zgName),
 				"{api_name}", strings.ToLower(zgAPIName),
 				"{id}", strings.ToLower(zgID),
+				"{shard}", strconv.Itoa(shard),
 			)
 			rendered := normalizeFQDN(replacer.Replace(c.ZonegroupTemplate))
 			if rendered != "" && rendered != "." && rendered != c.GlobalFQDN {
@@ -397,6 +426,38 @@ func (c *Config) resolveZonegroupFQDN(zg *Zonegroup, rawIdentifier string) (stri
 	}
 
 	return "", false
+}
+
+// resolveZonegroupVIPPool returns the configured VIPPool for a zonegroup, if any.
+func (c *Config) resolveZonegroupVIPPool(zg *Zonegroup, rawIdentifier string) (*VIPPool, bool) {
+	if len(c.ZonegroupVIPPools) == 0 {
+		return nil, false
+	}
+	for _, key := range zonegroupLookupKeys(zg, rawIdentifier) {
+		if pool, ok := c.ZonegroupVIPPools[key]; ok && !pool.Empty() {
+			return pool, true
+		}
+	}
+	return nil, false
+}
+
+func zonegroupLookupKeys(zg *Zonegroup, rawIdentifier string) []string {
+	candidates := make([]string, 0, 4)
+	if zg != nil {
+		if zg.ID != "" {
+			candidates = append(candidates, strings.ToLower(zg.ID))
+		}
+		if zg.Name != "" {
+			candidates = append(candidates, strings.ToLower(zg.Name))
+		}
+		if zg.APIName != "" {
+			candidates = append(candidates, strings.ToLower(zg.APIName))
+		}
+	}
+	if rawIdentifier != "" {
+		candidates = append(candidates, strings.ToLower(rawIdentifier))
+	}
+	return candidates
 }
 
 func isIPAddress(host string) bool {

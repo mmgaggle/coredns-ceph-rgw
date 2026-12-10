@@ -89,6 +89,47 @@ func parseConfig(c *caddy.Controller) (Config, error) {
 					return cfg, c.ArgErr()
 				}
 
+			case "shuffle_shards":
+				if !c.NextArg() {
+					return cfg, c.ArgErr()
+				}
+				n, err := strconv.Atoi(c.Val())
+				if err != nil {
+					return cfg, c.Errf("invalid shuffle_shards %q: %v", c.Val(), err)
+				}
+				cfg.ShuffleShards = n
+				if c.NextArg() {
+					return cfg, c.ArgErr()
+				}
+
+			case "vips_per_bucket":
+				if !c.NextArg() {
+					return cfg, c.ArgErr()
+				}
+				n, err := strconv.Atoi(c.Val())
+				if err != nil {
+					return cfg, c.Errf("invalid vips_per_bucket %q: %v", c.Val(), err)
+				}
+				cfg.VIPsPerBucket = n
+				if c.NextArg() {
+					return cfg, c.ArgErr()
+				}
+
+			case "zonegroup_vip_pool":
+				args := c.RemainingArgs()
+				if len(args) < 2 {
+					return cfg, c.Err("zonegroup_vip_pool requires <name-or-id> <cidr-or-ip> [cidr-or-ip...]")
+				}
+				key := strings.ToLower(strings.TrimSpace(args[0]))
+				pool := cfg.ZonegroupVIPPools[key]
+				if pool == nil {
+					pool = &VIPPool{}
+					cfg.ZonegroupVIPPools[key] = pool
+				}
+				if err := pool.AddCIDRs(args[1:]); err != nil {
+					return cfg, c.Errf("zonegroup_vip_pool %q: %v", args[0], err)
+				}
+
 			case "zonegroup":
 				args := c.RemainingArgs()
 				if len(args) != 2 {

@@ -193,12 +193,12 @@ func TestZonegroupFQDNResolutionPrecedence(t *testing.T) {
 	euZG := &p.PeriodMap.Zonegroups[1]
 
 	// 1. Explicit override wins over template and period.
-	if got, ok := cfg.resolveZonegroupFQDN(euZG, euZG.ID); !ok || got != "custom-eu.ceph.example.com." {
+	if got, ok := cfg.resolveZonegroupFQDN(euZG, euZG.ID, "b1"); !ok || got != "custom-eu.ceph.example.com." {
 		t.Fatalf("eu override = (%q, %v), want custom-eu.ceph.example.com.", got, ok)
 	}
 
 	// 2. Template wins over period auto-discovery when no override exists.
-	if got, ok := cfg.resolveZonegroupFQDN(usZG, usZG.ID); !ok || got != "s3.us-east.ceph.example.com." {
+	if got, ok := cfg.resolveZonegroupFQDN(usZG, usZG.ID, "b1"); !ok || got != "s3.us-east.ceph.example.com." {
 		t.Fatalf("us template = (%q, %v), want s3.us-east.ceph.example.com.", got, ok)
 	}
 
@@ -206,15 +206,15 @@ func TestZonegroupFQDNResolutionPrecedence(t *testing.T) {
 	cfg.ZonegroupTemplate = ""
 	cfg.ZonegroupOverrides = map[string]string{}
 
-	if got, ok := cfg.resolveZonegroupFQDN(usZG, usZG.ID); !ok || got != "s3.us-east.ceph.example.com." {
+	if got, ok := cfg.resolveZonegroupFQDN(usZG, usZG.ID, "b1"); !ok || got != "s3.us-east.ceph.example.com." {
 		t.Fatalf("us autodiscover = (%q, %v), want s3.us-east.ceph.example.com.", got, ok)
 	}
-	if got, ok := cfg.resolveZonegroupFQDN(euZG, euZG.ID); !ok || got != "s3.eu-west-ep.ceph.example.com." {
+	if got, ok := cfg.resolveZonegroupFQDN(euZG, euZG.ID, "b1"); !ok || got != "s3.eu-west-ep.ceph.example.com." {
 		t.Fatalf("eu endpoint autodiscover = (%q, %v), want s3.eu-west-ep.ceph.example.com.", got, ok)
 	}
 	// IP-only endpoint with no hostnames cannot produce a CNAME FQDN.
 	apZG := &p.PeriodMap.Zonegroups[2]
-	if got, ok := cfg.resolveZonegroupFQDN(apZG, apZG.ID); ok {
+	if got, ok := cfg.resolveZonegroupFQDN(apZG, apZG.ID, "b1"); ok {
 		t.Fatalf("ap IP-only autodiscover = (%q, %v), expected false", got, ok)
 	}
 }

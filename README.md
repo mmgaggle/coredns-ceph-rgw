@@ -27,6 +27,7 @@ Because DNS CNAME resolution preserves the client's original HTTP `Host: photos.
 ### Key Features
 
 - **Direct zonegroup CNAME steering**: `<bucket>.<global_fqdn>` -> `<zonegroup_fqdn>.` (including dotted bucket names like `my.logs.bucket.s3.ceph.example.com`).
+- **Shuffle-sharded multi-A/AAAA ECMP fanout**: supports deterministic `{shard}` bucketing (`s{shard}.s3.{zonegroup}.ceph.example.com`) and optional per-zonegroup VIP pools (`zonegroup_vip_pool` + `vips_per_bucket`) using Rendezvous (HRW) hashing to inline multiple distinct A/AAAA VIPs per bucket/shard—enabling direct-to-RGW ECMP with zero HAProxy buffering and combinatorial blast-radius isolation.
 - **Incremental `mdlog` tailing**: every CoreDNS instance passively tails `GET /admin/log?type=metadata` across all mdlog shards (auto-discovering the realm's metadata master zone endpoints from the active period, or using explicit `mdlog_endpoint` overrides) for near-real-time bucket create/delete updates with zero RADOS watch/notify blast radius on RGW.
 - **Hybrid fallback & reconciliation**: combines `mdlog` tailing with periodic paginated reconciliation (`GET /admin/bucket?stats=true`) and singleflight on-demand lookups (`GET /admin/bucket?bucket=<name>&stats=false`) with positive/negative TTL caching.
 - **Flexible zonegroup FQDN mapping**: supports FQDN templates (`{zonegroup}`, `{api_name}`, `{id}`), explicit per-zonegroup overrides, and automatic discovery from the active RGW realm period (`GET /admin/realm/period`).
@@ -109,7 +110,10 @@ s3.ceph.example.com:53 {
 | Directive | Default | Description |
 |---|---|---|
 | `global_fqdn <fqdn>` | *(required)* | Global S3 FQDN (can also be passed inline after `cephrgw`). |
-| `zonegroup_template <tpl>` | `""` | Zonegroup FQDN template supporting `{zonegroup}`, `{api_name}`, and `{id}`. |
+| `zonegroup_template <tpl>` | `""` | Zonegroup FQDN template supporting `{zonegroup}`, `{api_name}`, `{id}`, and `{shard}`. |
+| `shuffle_shards <int>` | `0` (`16` if `{shard}` used) | Number of deterministic bucket shards when `{shard}` is present in `zonegroup_template`. |
+| `zonegroup_vip_pool <zg> <cidr...>` | *(none)* | Dual-stack VIP CIDR(s) or IP(s) for a zonegroup; enables inlining shuffle-sharded A/AAAA records after CNAME answers and direct A/AAAA serving for zonegroup/shard FQDNs. Repeatable. |
+| `vips_per_bucket <int>` | `4` | Number of deterministic shuffle-sharded A/AAAA VIPs returned per shard/zonegroup from a VIP pool. |
 | `zonegroup <key> <fqdn>` | *(none)* | Explicit override mapping a zonegroup name, `api_name`, or UUID to an FQDN. Repeatable. |
 | `endpoint <url> [url...]` | *(required)* | One or more Ceph RGW Admin Ops API base URLs (`http://` or `https://`). Repeatable. |
 | `admin_path <path>` | `/admin` | Ceph RGW Admin Ops entry point path. |

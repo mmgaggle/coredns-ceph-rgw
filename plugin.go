@@ -2,6 +2,7 @@ package cephrgw
 
 import (
 	"context"
+	"net"
 	"strings"
 
 	"github.com/coredns/coredns/plugin"
@@ -53,6 +54,10 @@ func (p *CephRGW) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dns.Msg
 	// 2. Bucket subdomain query: <bucket>.<global_fqdn>
 	suffix := "." + p.Cfg.GlobalFQDN
 	if !strings.HasSuffix(qname, suffix) {
+		// 2b. Direct query for a zonegroup or shuffle-shard FQDN backed by a VIP pool.
+		if pool, zgLabel, ok := p.Store.MatchZonegroupVIPPool(qname); ok {
+			return p.serveDirectVIPs(w, r, state.QName(), qname, qtype, pool, zgLabel)
+		}
 		return plugin.NextOrFailure(p.Name(), p.Next, ctx, w, r)
 	}
 
@@ -66,25 +71,25 @@ func (p *CephRGW) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dns.Msg
 		return p.writeNODATA(w, r)
 	}
 
-	targetFQDN, zgLabel, found, err := p.Store.ResolveBucket(ctx, bucket)
+	res, found, err := p.Store.ResolveBucketDetail(ctx, bucket)
 	if err != nil {
 		log.Warningf("failed resolving bucket %q: %v", bucket, err)
-		requestsTotal.WithLabelValues("error", zgLabel).Inc()
+		requestsTotal.WithLabelValues("error", res.Zonegroup).Inc()
 		return dns.RcodeServerFailure, err
 	}
 
 	if found {
-		if targetFQDN == qname {
-			log.Warningf("refusing self-referential CNAME for %q -> %q", qname, targetFQDN)
-			requestsTotal.WithLabelValues("error", zgLabel).Inc()
+		if res.TargetFQDN == qname {
+			log.Warningf("refusing self-referential CNAME for %q -> %q", qname, res.TargetFQDN)
+			requestsTotal.WithLabelValues("error", res.Zonegroup).Inc()
 			return dns.RcodeServerFailure, nil
 		}
-		requestsTotal.WithLabelValues("hit", zgLabel).Inc()
-		return p.writeCNAME(w, r, state.QName(), targetFQDN)
+		requestsTotal.WithLabelValues("hit", res.Zonegroup).Inc()
+		return p.writeCNAMEWithVIPs(w, r, state.QName(), qtype, res.TargetFQDN, res.VIPPool)
 	}
 
 	// 3. Bucket not found in RGW: apply unknown_bucket policy.
-	return p.serveUnknownBucket(ctx, w, r, state)
+	return p.serveUnknownBucket(ctx, w, r, state, bucket)
 }
 
 func (p *CephRGW) serveApex(ctx context.Context, w dns.ResponseWriter, r *dns.Msg, state request.Request) (int, error) {
@@ -93,38 +98,38 @@ func (p *CephRGW) serveApex(ctx context.Context, w dns.ResponseWriter, r *dns.Ms
 		return plugin.NextOrFailure(p.Name(), p.Next, ctx, w, r)
 	}
 
-	targetFQDN, zgLabel, ok := p.Store.ResolveDefaultFQDN()
+	res, ok := p.Store.ResolveDefaultDetail("")
 	if !ok {
 		log.Warningf("apex query for %q failed: no default zonegroup FQDN available", state.Name())
 		requestsTotal.WithLabelValues("error", "apex").Inc()
 		return dns.RcodeServerFailure, nil
 	}
-	if targetFQDN == strings.ToLower(state.Name()) {
+	if res.TargetFQDN == strings.ToLower(state.Name()) {
 		log.Warningf("refusing self-referential apex CNAME for %q", state.Name())
 		requestsTotal.WithLabelValues("error", "apex").Inc()
 		return dns.RcodeServerFailure, nil
 	}
 
-	requestsTotal.WithLabelValues("apex", zgLabel).Inc()
-	return p.writeCNAME(w, r, state.QName(), targetFQDN)
+	requestsTotal.WithLabelValues("apex", res.Zonegroup).Inc()
+	return p.writeCNAMEWithVIPs(w, r, state.QName(), state.QType(), res.TargetFQDN, res.VIPPool)
 }
 
-func (p *CephRGW) serveUnknownBucket(ctx context.Context, w dns.ResponseWriter, r *dns.Msg, state request.Request) (int, error) {
+func (p *CephRGW) serveUnknownBucket(ctx context.Context, w dns.ResponseWriter, r *dns.Msg, state request.Request, bucket string) (int, error) {
 	switch p.Cfg.UnknownBucketPolicy {
 	case UnknownBucketDefault:
-		targetFQDN, zgLabel, ok := p.Store.ResolveDefaultFQDN()
+		res, ok := p.Store.ResolveDefaultDetail(bucket)
 		if !ok {
 			log.Warningf("unknown bucket query %q failed: no default zonegroup FQDN available", state.Name())
 			requestsTotal.WithLabelValues("error", "default").Inc()
 			return dns.RcodeServerFailure, nil
 		}
-		if targetFQDN == strings.ToLower(state.Name()) {
+		if res.TargetFQDN == strings.ToLower(state.Name()) {
 			log.Warningf("refusing self-referential default CNAME for %q", state.Name())
 			requestsTotal.WithLabelValues("error", "default").Inc()
 			return dns.RcodeServerFailure, nil
 		}
-		requestsTotal.WithLabelValues("default", zgLabel).Inc()
-		return p.writeCNAME(w, r, state.QName(), targetFQDN)
+		requestsTotal.WithLabelValues("default", res.Zonegroup).Inc()
+		return p.writeCNAMEWithVIPs(w, r, state.QName(), state.QType(), res.TargetFQDN, res.VIPPool)
 
 	case UnknownBucketNXDOMAIN:
 		requestsTotal.WithLabelValues("nxdomain", "none").Inc()
@@ -143,7 +148,23 @@ func (p *CephRGW) serveUnknownBucket(ctx context.Context, w dns.ResponseWriter, 
 	}
 }
 
-func (p *CephRGW) writeCNAME(w dns.ResponseWriter, r *dns.Msg, qname, targetFQDN string) (int, error) {
+func (p *CephRGW) serveDirectVIPs(w dns.ResponseWriter, r *dns.Msg, origQName, normQName string, qtype uint16, pool *VIPPool, zgLabel string) (int, error) {
+	if qtype == dns.TypeDS {
+		return p.writeNODATA(w, r)
+	}
+	m := new(dns.Msg)
+	m.SetReply(r)
+	m.Authoritative = true
+
+	m.Answer = append(m.Answer, p.buildVIPRecords(origQName, normQName, qtype, pool)...)
+	requestsTotal.WithLabelValues("vip_direct", zgLabel).Inc()
+	if err := w.WriteMsg(m); err != nil {
+		return dns.RcodeServerFailure, err
+	}
+	return dns.RcodeSuccess, nil
+}
+
+func (p *CephRGW) writeCNAMEWithVIPs(w dns.ResponseWriter, r *dns.Msg, qname string, qtype uint16, targetFQDN string, pool *VIPPool) (int, error) {
 	m := new(dns.Msg)
 	m.SetReply(r)
 	m.Authoritative = true
@@ -158,10 +179,37 @@ func (p *CephRGW) writeCNAME(w dns.ResponseWriter, r *dns.Msg, qname, targetFQDN
 			Target: targetFQDN,
 		},
 	}
+	if pool != nil {
+		m.Answer = append(m.Answer, p.buildVIPRecords(targetFQDN, targetFQDN, qtype, pool)...)
+	}
 	if err := w.WriteMsg(m); err != nil {
 		return dns.RcodeServerFailure, err
 	}
 	return dns.RcodeSuccess, nil
+}
+
+func (p *CephRGW) buildVIPRecords(owner, hashKey string, qtype uint16, pool *VIPPool) []dns.RR {
+	if pool == nil {
+		return nil
+	}
+	var records []dns.RR
+	switch qtype {
+	case dns.TypeA:
+		for _, ip := range pool.SelectIPv4(hashKey, p.Cfg.VIPsPerBucket) {
+			records = append(records, &dns.A{
+				Hdr: dns.RR_Header{Name: owner, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: p.Cfg.TTL},
+				A:   net.IP(ip.AsSlice()),
+			})
+		}
+	case dns.TypeAAAA:
+		for _, ip := range pool.SelectIPv6(hashKey, p.Cfg.VIPsPerBucket) {
+			records = append(records, &dns.AAAA{
+				Hdr:  dns.RR_Header{Name: owner, Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: p.Cfg.TTL},
+				AAAA: net.IP(ip.AsSlice()),
+			})
+		}
+	}
+	return records
 }
 
 func (p *CephRGW) writeNXDOMAIN(w dns.ResponseWriter, r *dns.Msg) (int, error) {
